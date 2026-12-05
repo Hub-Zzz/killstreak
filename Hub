@@ -1,0 +1,378 @@
+--[[
+    KILLSTREAK | Venice
+    Aimbot (wall check + selección Head/Torso + barra de FOV) + ESP rojo
+    Ejecutar en el menú principal o en partida.
+]]
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Camera = Workspace.CurrentCamera
+local LP = Players.LocalPlayer
+
+local Config = {
+    ESP = false,
+    ESPColor = Color3.fromRGB(255, 0, 0),
+    ShowName = true,
+    ShowDistance = true,
+    Aimbot = false,
+    AimKey = "MouseButton2",
+    AimPart = "Head",
+    FOV = 220,
+    Smoothness = 0.25,
+    WallCheck = true,
+    MaxDistance = 600,
+    TeamCheck = true,
+    ShowFOV = true,
+}
+
+--=========================================================
+-- UTILIDADES
+--=========================================================
+local function getCharacter(plr)
+    local char = plr.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return nil end
+    return char, hum
+end
+
+local function getAimPart(char)
+    if Config.AimPart == "Head" then
+        return char:FindFirstChild("Head")
+    end
+    return char:FindFirstChild("UpperTorso")
+        or char:FindFirstChild("Torso")
+        or char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isKeyDown()
+    local kc = Enum.KeyCode[Config.AimKey]
+    if kc and UserInputService:IsKeyDown(kc) then return true end
+    local ut = Enum.UserInputType[Config.AimKey]
+    if ut and UserInputService:IsMouseButtonPressed(ut) then return true end
+    return false
+end
+
+-- Verifica que no haya pared entre la cámara y la parte objetivo
+local function isVisible(targetPart)
+    if not Config.WallCheck then return true end
+    local origin = Camera.CFrame.Position
+    local dir = targetPart.Position - origin
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local ignore = {}
+    if LP.Character then table.insert(ignore, LP.Character) end
+    if targetPart.Parent then table.insert(ignore, targetPart.Parent) end
+    params.FilterDescendantsInstances = ignore
+
+    local hit = Workspace:Raycast(origin, dir, params)
+    if not hit then return true end
+    return hit.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+--=========================================================
+-- ESP
+--=========================================================
+local espData = {}
+
+local function clearESP(plr)
+    local d = espData[plr]
+    if d then
+        if d.hl then d.hl:Destroy() end
+        if d.bb then d.bb:Destroy() end
+        espData[plr] = nil
+    end
+end
+
+local function buildESP(plr)
+    clearESP(plr)
+    if not Config.ESP or plr == LP then return end
+
+    local char = getCharacter(plr)
+    if not char then return end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local hl = Instance.new("Highlight")
+    hl.Name = "VeniceESP"
+    hl.Adornee = char
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.FillColor = Config.ESPColor
+    hl.OutlineColor = Config.ESPColor
+    hl.FillTransparency = 0.6
+    hl.OutlineTransparency = 0
+    hl.Parent = char
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "VeniceESPText"
+    bb.Adornee = root
+    bb.Size = UDim2.fromOffset(220, 44)
+    bb.StudsOffset = Vector3.new(0, 2.6, 0)
+    bb.AlwaysOnTop = true
+    bb.Parent = char
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.fromScale(1, 1)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 14
+    lbl.TextColor3 = Config.ESPColor
+    lbl.TextStrokeTransparency = 0.4
+    lbl.Text = plr.Name
+    lbl.Parent = bb
+
+    espData[plr] = { hl = hl, bb = bb, lbl = lbl }
+end
+
+local function refreshAllESP()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        buildESP(plr)
+    end
+end
+
+-- Actualiza textos y colores
+task.spawn(function()
+    while true do
+        for plr, d in pairs(espData) do
+            local char = plr.Character
+            if not Config.ESP or not char then
+                clearESP(plr)
+            else
+                local root = char:FindFirstChild("HumanoidRootPart")
+                local camPos = Camera.CFrame.Position
+                local txt = ""
+                if Config.ShowName then txt = plr.Name end
+                if Config.ShowDistance and root then
+                    local dist = math.floor((root.Position - camPos).Magnitude)
+                    txt = (txt ~= "" and (txt .. " ") or "") .. "[" .. dist .. "m]"
+                end
+                d.lbl.Text = txt
+                d.lbl.TextColor3 = Config.ESPColor
+                d.hl.FillColor = Config.ESPColor
+                d.hl.OutlineColor = Config.ESPColor
+            end
+        end
+        task.wait(0.15)
+    end
+end)
+
+--=========================================================
+-- AIMBOT
+--=========================================================
+local fovCircle = Drawing.new("Circle")
+fovCircle.Thickness = 1.5
+fovCircle.NumSides = 64
+fovCircle.Filled = false
+fovCircle.Transparency = 0.9
+fovCircle.Color = Color3.fromRGB(255, 255, 255)
+fovCircle.Visible = false
+
+local function getTarget()
+    local center = Camera.ViewportSize / 2
+    local best, bestDist = nil, Config.FOV
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local char = getCharacter(plr)
+            if char and (not Config.TeamCheck or plr.Team ~= LP.Team) then
+                local root = char:FindFirstChild("HumanoidRootPart")
+                local part = getAimPart(char)
+                if root and part then
+                    local dist3D = (root.Position - Camera.CFrame.Position).Magnitude
+                    if dist3D <= Config.MaxDistance then
+                        local screen, onScreen = Camera:WorldToViewportPoint(part.Position)
+                        if onScreen and screen.Z > 0 then
+                            local d = (Vector2.new(screen.X, screen.Y) - center).Magnitude
+                            if d < bestDist and isVisible(part) then
+                                best, bestDist = part, d
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+RunService.RenderStepped:Connect(function()
+    local active = Config.Aimbot and isKeyDown() and not UserInputService:GetFocusedTextBox()
+
+    fovCircle.Position = Camera.ViewportSize / 2
+    fovCircle.Radius = Config.FOV
+    fovCircle.Visible = Config.Aimbot and Config.ShowFOV
+
+    if not active then return end
+
+    local target = getTarget()
+    if target then
+        local goal = CFrame.lookAt(Camera.CFrame.Position, target.Position)
+        Camera.CFrame = Camera.CFrame:Lerp(goal, Config.Smoothness)
+    end
+end)
+
+--=========================================================
+-- EVENTOS
+--=========================================================
+local function hookPlayer(plr)
+    plr.CharacterAdded:Connect(function()
+        task.wait(0.4)
+        buildESP(plr)
+    end)
+    plr.CharacterRemoving:Connect(function()
+        clearESP(plr)
+    end)
+    task.wait(0.3)
+    buildESP(plr)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do hookPlayer(plr) end
+Players.PlayerAdded:Connect(hookPlayer)
+Players.PlayerRemoving:Connect(clearESP)
+
+--=========================================================
+-- INTERFAZ
+--=========================================================
+local Window = Rayfield:CreateWindow({
+    Name = "KILLSTREAK | Venice",
+    LoadingTitle = "KILLSTREAK",
+    LoadingSubtitle = "Aimbot + ESP",
+    Theme = "DarkBlue",
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = "VeniceKillstreak",
+        FileName = "config",
+    },
+    KeySystem = false,
+})
+
+local AimTab = Window:CreateTab("Aimbot", 4483362458)
+local EspTab = Window:CreateTab("ESP", 4483362458)
+
+AimTab:CreateSection("General")
+
+AimTab:CreateToggle({
+    Name = "Activar Aimbot",
+    CurrentValue = false,
+    Flag = "AimbotOn",
+    Callback = function(v) Config.Aimbot = v end,
+})
+
+AimTab:CreateKeybind({
+    Name = "Tecla del Aimbot",
+    CurrentKeybind = "MouseButton2",
+    HoldToInteract = false,
+    Flag = "AimbotKey",
+    Callback = function(key) Config.AimKey = key end,
+})
+
+AimTab:CreateDropdown({
+    Name = "Parte a apuntar",
+    Options = { "Head", "Torso" },
+    CurrentOption = "Head",
+    Flag = "AimPart",
+    Callback = function(opt)
+        Config.AimPart = (typeof(opt) == "table" and opt[1]) or opt
+    end,
+})
+
+AimTab:CreateSection("Precisión")
+
+AimTab:CreateToggle({
+    Name = "Wall Check (no apuntar a través de paredes)",
+    CurrentValue = true,
+    Flag = "WallCheck",
+    Callback = function(v) Config.WallCheck = v end,
+})
+
+AimTab:CreateToggle({
+    Name = "Ignorar compañeros de equipo",
+    CurrentValue = true,
+    Flag = "TeamCheck",
+    Callback = function(v) Config.TeamCheck = v end,
+})
+
+AimTab:CreateSection("Alcance")
+
+AimTab:CreateSlider({
+    Name = "Tamaño del FOV",
+    Range = { 40, 600 },
+    Increment = 10,
+    Suffix = "px",
+    CurrentValue = 220,
+    Flag = "FOV",
+    Callback = function(v) Config.FOV = v end,
+})
+
+AimTab:CreateSlider({
+    Name = "Suavidad",
+    Range = { 0.01, 1 },
+    Increment = 0.01,
+    CurrentValue = 0.25,
+    Flag = "Smooth",
+    Callback = function(v) Config.Smoothness = v end,
+})
+
+AimTab:CreateSlider({
+    Name = "Distancia máxima",
+    Range = { 50, 1500 },
+    Increment = 50,
+    Suffix = "m",
+    CurrentValue = 600,
+    Flag = "MaxDist",
+    Callback = function(v) Config.MaxDistance = v end,
+})
+
+AimTab:CreateToggle({
+    Name = "Mostrar círculo de FOV",
+    CurrentValue = true,
+    Flag = "ShowFOV",
+    Callback = function(v) Config.ShowFOV = v end,
+})
+
+EspTab:CreateSection("ESP")
+
+EspTab:CreateToggle({
+    Name = "Activar ESP",
+    CurrentValue = false,
+    Flag = "ESPOn",
+    Callback = function(v)
+        Config.ESP = v
+        if v then refreshAllESP() else
+            for plr in pairs(espData) do clearESP(plr) end
+        end
+    end,
+})
+
+EspTab:CreateColorPicker({
+    Name = "Color del ESP",
+    Color = Color3.fromRGB(255, 0, 0),
+    Flag = "ESPColor",
+    Callback = function(c) Config.ESPColor = c end,
+})
+
+EspTab:CreateToggle({
+    Name = "Mostrar nombre",
+    CurrentValue = true,
+    Flag = "ShowName",
+    Callback = function(v) Config.ShowName = v end,
+})
+
+EspTab:CreateToggle({
+    Name = "Mostrar distancia",
+    CurrentValue = true,
+    Flag = "ShowDist",
+    Callback = function(v) Config.ShowDistance = v end,
+})
+
+Rayfield:Notify({
+    Title = "KILLSTREAK",
+    Content = "Sin auto disparo. Ajusta el tamaño del FOV con la barra de la pestaña Aimbot.",
+    Duration = 6,
+})
